@@ -4107,34 +4107,22 @@ function generatePDF(buyerId,opts){
   const abn=abonado(b), sal=saldo(b), pct=b.total>0?abn/b.total:0;
   y=dataRow('Valor de venta',COP(b.total),y,0);
   y=dataRow('Total abonado a la fecha',COP(abn),y,1);
-  y=dataRow('Saldo pendiente',COP(sal),y,2,true);
-  y=dataRow('Avance de pago',(pct*100).toFixed(1)+'%',y,3);
+  /* Resumen apoyado en slMora: fuente única del cálculo de mora y condonación. */
+  const _R = window.slMora ? window.slMora(b) : null;
+  if(_R && _R.interesPagado>0.5) y=dataRow('Abono aplicado a intereses de mora',COP(_R.interesPagado),y,2);
+  y=dataRow('Saldo pendiente de capital',COP(Math.max(0,sal)),y,2,true);
+  y=dataRow('Avance de pago',(Math.min(1,pct)*100).toFixed(1)+'%',y,3);
   if(b.prom) y=dataRow('Promesa de compraventa',b.prom,y,4);
-  (function(){
-    const EAr=(()=>{const v=+((DB.config||{}).usuraEA); return (v>0&&v<200)?v:0;})();
-    const tod=new Date().toISOString().slice(0,10);
-    const dd=(a,z)=>Math.round((new Date(z+'T12:00')-new Date(a+'T12:00'))/864e5);
-    const ii=(cap,d)=>(EAr>0&&d>0&&cap>0.5)?cap*(Math.pow(1+EAr/100,d/365)-1):0;
-    const pool=(b.payments||[]).filter(p=>p.date&&+p.amount>0).slice().sort((x,z)=>x.date<z.date?-1:1).map(p=>({date:p.date,rem:+p.amount}));
-    let pi2=0, capV=0, intCorr=0, intHis=0;
-    (b.plan||[]).slice().sort((x,z)=>x.date<z.date?-1:1).forEach(c=>{
-      let need=+c.amount||0;
-      while(need>0.5&&pi2<pool.length){
-        const p=pool[pi2];
-        if(p.rem<=0.5){pi2++;continue;}
-        const take=Math.min(p.rem,need);
-        const d=dd(c.date,p.date); if(d>0) intHis+=ii(take,d);
-        p.rem-=take; need-=take;
-      }
-      if(need>0.5&&c.date&&c.date<=tod){ capV+=need; intCorr+=ii(need,dd(c.date,tod)); }
-    });
-    if(capV>1||intHis>1){
-      let idx=5;
-      if(capV>1) y=dataRow('Capital vencido a la fecha',COP(capV),y,idx++);
-      y=dataRow('Intereses de mora causados'+(EAr>0?' ('+String(EAr).replace('.',',')+'% E.A.)':''),COP(intHis+intCorr),y,idx++);
-      y=dataRow('Total para normalizar hoy',COP(capV+intHis+intCorr),y,idx++,true);
-    }
-  })();
+  if(_R && (_R.capitalVencido>1 || _R.interes>1)){
+    const EAr=_R.ea;
+    let idx=5;
+    if(_R.capitalVencido>1) y=dataRow('Capital vencido a la fecha',COP(_R.capitalVencido),y,idx++);
+    y=dataRow('Intereses de mora causados'+(EAr>0?' ('+String(EAr).replace('.',',')+'% E.A.)':''),COP(_R.interes),y,idx++);
+    if(_R.condonado>0.5)
+      y=dataRow('Condonación'+(_R.cond&&_R.cond.pct?' del '+String(_R.cond.pct).replace('.',',')+'%':'')+' otorgada por Sierraluna','- '+COP(_R.condonado),y,idx++);
+    if(_R.interesPagado>0.5) y=dataRow('Abonos aplicados a intereses','- '+COP(_R.interesPagado),y,idx++);
+    y=dataRow(_R.total>0.5?'Total para normalizar hoy':'Saldo total pendiente',COP(_R.total),y,idx++,true);
+  }
   // Progress bar
   const bw=W-2*M; doc.setFillColor(...lgray); doc.rect(M,y+2,bw,4,'F');
   doc.setFillColor(...navy); doc.rect(M,y+2,bw*Math.min(1,pct),4,'F');
@@ -4278,8 +4266,18 @@ function generatePDF(buyerId,opts){
       const _saldo=Math.max(0,capitalVencido+_neto-_intPag);
       doc.setFillColor(...(_saldo>0.5?[208,90,58]:[29,107,63])); doc.rect(M,y,W-2*M,8.5,'F');
       doc.setFont('helvetica','bold'); doc.setFontSize(9.5); doc.setTextColor(255,255,255);
-      doc.text(_saldo>0.5?'TOTAL PARA NORMALIZAR HOY':'SALDO PENDIENTE',M+3,y+5.7);
+      doc.text(_saldo>0.5?'TOTAL PARA NORMALIZAR HOY':'CUENTA AL DÍA · SIN SALDO PENDIENTE',M+3,y+5.7);
       doc.text(COP(_saldo),W-M-3,y+5.7,{align:'right'}); y+=12;
+      if(_saldo<=0.5){
+        if(y>252){doc.addPage();y=20;}
+        doc.setFillColor(234,246,238); doc.rect(M,y,W-2*M,10,'F');
+        doc.setDrawColor(29,107,63); doc.setLineWidth(0.4); doc.rect(M,y,W-2*M,10,'S');
+        doc.setFont('helvetica','bold'); doc.setFontSize(8); doc.setTextColor(29,107,63);
+        doc.text('El comprador se encuentra a paz y salvo por capital e intereses de mora'+(b.lote?' sobre el lote '+b.lote:'')+'.',M+4,y+4.4);
+        doc.setFont('helvetica','normal'); doc.setFontSize(7); doc.setTextColor(...gray);
+        doc.text('No existen sumas pendientes a la fecha de corte de este documento.',M+4,y+7.8);
+        y+=14;
+      }
       if(_condM>0.5){
         if(y>248){doc.addPage();y=20;}
         doc.setFillColor(252,238,232); doc.rect(M,y,W-2*M,_cond.nota?13.6:10.4,'F');
