@@ -4260,10 +4260,38 @@ function generatePDF(buyerId,opts){
       let ri=0;
       if(capitalVencido>1) y=dataRow('Capital vencido a la fecha',COP(capitalVencido),y,ri++);
       y=dataRow('Intereses de mora causados'+(EA_PDF>0?' ('+String(EA_PDF).replace('.',',')+'% E.A.)':''),COP(interesHist+interesMora),y,ri++,true);
-      doc.setFillColor(208,90,58); doc.rect(M,y,W-2*M,8.5,'F');
+      /* ── Condonación de intereses, si el comprador la tiene otorgada ── */
+      const _intTot=interesHist+interesMora;
+      const _cond=(b.cond && +b.cond.monto>0) ? b.cond : null;
+      const _condM=_cond ? Math.min(+_cond.monto,_intTot) : 0;
+      const _neto=Math.max(0,_intTot-_condM);
+      if(_condM>0.5){
+        doc.setFillColor(252,238,232); doc.rect(M,y,W-2*M,6.5,'F');
+        doc.setTextColor(208,90,58); doc.setFont('helvetica','bold'); doc.setFontSize(8.5);
+        doc.text('Condonación'+(_cond.pct?' del '+String(_cond.pct).replace('.',',')+'%':'')+' otorgada por Sierraluna Group S.A.S.',M+3,y+4.6);
+        doc.text('- '+COP(_condM),W-M-3,y+4.6,{align:'right'}); y+=6.5;
+        y=dataRow('Intereses a cargo del comprador',COP(_neto),y,ri++,true);
+      }
+      const _MO=window.slMora?window.slMora(b):null;
+      const _intPag=_MO?Math.min(_MO.interesPagado||0,_neto):0;
+      if(_intPag>0.5) y=dataRow('Abonos aplicados a intereses','- '+COP(_intPag),y,ri++);
+      const _saldo=Math.max(0,capitalVencido+_neto-_intPag);
+      doc.setFillColor(...(_saldo>0.5?[208,90,58]:[29,107,63])); doc.rect(M,y,W-2*M,8.5,'F');
       doc.setFont('helvetica','bold'); doc.setFontSize(9.5); doc.setTextColor(255,255,255);
-      doc.text('TOTAL PARA NORMALIZAR HOY',M+3,y+5.7);
-      doc.text(COP(capitalVencido+interesHist+interesMora),W-M-3,y+5.7,{align:'right'}); y+=12;
+      doc.text(_saldo>0.5?'TOTAL PARA NORMALIZAR HOY':'SALDO PENDIENTE',M+3,y+5.7);
+      doc.text(COP(_saldo),W-M-3,y+5.7,{align:'right'}); y+=12;
+      if(_condM>0.5){
+        if(y>248){doc.addPage();y=20;}
+        doc.setFillColor(252,238,232); doc.rect(M,y,W-2*M,_cond.nota?13.6:10.4,'F');
+        doc.setDrawColor(208,90,58); doc.setLineWidth(0.4); doc.rect(M,y,W-2*M,_cond.nota?13.6:10.4,'S');
+        doc.setFont('helvetica','bold'); doc.setFontSize(7.6); doc.setTextColor(208,90,58);
+        doc.text('Condonación de intereses por '+COP(_condM)+(_cond.fecha?', otorgada el '+fD(_cond.fecha):''),M+4,y+4.6);
+        doc.setFont('helvetica','normal'); doc.setFontSize(7); doc.setTextColor(...gray);
+        doc.text('Es una liberalidad otorgada por Sierraluna Group S.A.S. por una sola vez, exclusiva sobre los intereses aquí liquidados. No constituye renuncia,',M+4,y+7.8);
+        doc.text('modificación ni novación de lo pactado en la promesa de compraventa, ni genera derecho a condonaciones futuras.',M+4,y+10.4);
+        if(_cond.nota){ doc.setFont('helvetica','italic'); doc.text(String(_cond.nota).slice(0,150),M+4,y+13); }
+        y+=(_cond.nota?17.6:14.4);
+      }
       // ── Detalle del cálculo: de dónde sale cada peso de interés ──
       if(moraDet.length){
         const encDet=()=>{
@@ -5837,8 +5865,19 @@ function logout(){
                                                   : (need<monto-1?"parcial":"pendiente")),
         intHist:intH, diasRetraso:retr, intCorr:intC, diasMora:dm, interes:intH+intC});
     });
+    /* Condonación de intereses: monto congelado en el momento en que se otorga,
+       guardado en b.cond. Nunca puede superar el interés causado. */
+    var cond = (b.cond && +b.cond.monto > 0) ? b.cond : null;
+    var condM = cond ? Math.min(+cond.monto, hist+act) : 0;
+    var neto  = Math.max(0, hist+act-condM);
+    /* Excedente: lo abonado por encima del capital total se imputa a los intereses. */
+    var sobra = pool.reduce(function(a,p){ return a+Math.max(0,p.rem); },0);
+    var intPag = Math.min(sobra, neto);
+    var saldoInt = Math.max(0, neto-intPag);
     return {ea:ea, hoy:hoy, rows:rows, cuotas:cuotas, hist:hist, act:act, interes:hist+act,
-            capitalVencido:capVenc, pendiente:pendTot, total:capVenc+hist+act, fc:fc};
+            cond:cond, condonado:condM, interesNeto:neto,
+            excedente:sobra, interesPagado:intPag, saldoInteres:saldoInt,
+            capitalVencido:capVenc, pendiente:pendTot, total:capVenc+saldoInt, fc:fc};
   };
 
   /* Tabla HTML del detalle — compartida por la carta de cobro y el estado de cuenta en HTML */
@@ -5854,7 +5893,21 @@ function logout(){
          '<td class="r"><b>'+money(r.int)+'</b></td></tr>';
     });
     h+='</tbody><tfoot><tr class="tot"><td colspan="4"><b>Total intereses causados</b></td>'+
-       '<td class="r"><b>'+money(M.interes)+'</b></td></tr></tfoot></table>'+
+       '<td class="r"><b>'+money(M.interes)+'</b></td></tr>';
+    if(M.condonado>0.5){
+      h+='<tr class="tot" style="color:#c0392b"><td colspan="4"><b>Condonación otorgada por Sierraluna Group S.A.S.'+
+         (M.cond&&M.cond.pct?' ('+String(M.cond.pct).replace(".",",")+'%)':'')+'</b></td>'+
+         '<td class="r"><b>− '+money(M.condonado)+'</b></td></tr>'+
+         '<tr class="tot"><td colspan="4"><b>Intereses a cargo del comprador</b></td>'+
+         '<td class="r"><b>'+money(M.interesNeto)+'</b></td></tr>';
+    }
+    if(M.interesPagado>0.5){
+      h+='<tr class="tot"><td colspan="4"><b>Abonos aplicados a intereses</b></td>'+
+         '<td class="r"><b>− '+money(M.interesPagado)+'</b></td></tr>'+
+         '<tr class="tot" style="color:#1d6b3f"><td colspan="4"><b>Saldo de intereses por pagar</b></td>'+
+         '<td class="r"><b>'+money(M.saldoInteres)+'</b></td></tr>';
+    }
+    h+='</tfoot></table>'+
        '<p style="font-size:10px;color:#5b6573;font-style:italic;margin:6px 0 0;text-align:left">'+
        'Interés = capital × ((1 + '+String(M.ea).replace(".",",")+'%)^(días/365) − 1), a la tasa máxima legal certificada por la Superintendencia Financiera. '+
        'Los abonos se imputan a las cuotas en orden cronológico de vencimiento; una cuota cubierta después de su fecha causa interés por los días de retraso.</p>';
@@ -6533,12 +6586,51 @@ td.f360-link:hover{text-decoration:underline;color:#4a7eb5}
     document.getElementById("f360_acts").innerHTML=
       '<button class="ab gold" onclick="printStatement(\''+b.id+'\')">⎙ Estado de cuenta</button>'+
       (venc>1?'<button class="ab" onclick="printCarta(\''+b.id+'\')">✉ Carta de cobro</button>':"")+
+      (window.slMora(b).interes>1||b.cond
+        ? '<button class="ab" onclick="condonarIntereses(\''+b.id+'\')">'+
+          (b.cond&&+b.cond.monto>0?'Condonación: '+m$(b.cond.monto):'% Condonar intereses')+'</button>'
+        : "")+
       '<button class="ab" onclick="try{copyReminder(\''+b.id+'\',this)}catch(_){}">Copiar recordatorio</button>'+
       (tel?'<a class="ab" style="text-decoration:none" target="_blank" href="https://wa.me/57'+tel+'">WhatsApp</a>':"")+
       (b.promesaUrl?'<a class="ab" style="text-decoration:none" target="_blank" href="'+b.promesaUrl+'">Carpeta Drive ↗</a>':"");
     document.getElementById("f360_ov").classList.add("open");
   }
   function closeFicha(){ document.getElementById("f360_ov").classList.remove("open"); }
+
+  /* ---------- Condonación de intereses de mora ----------
+     Guarda en b.cond un MONTO CONGELADO al momento de otorgarla, junto con el
+     porcentaje, la base de cálculo y la fecha, para que quede auditable aunque
+     el interés siga creciendo después.                                        */
+  function condonarIntereses(id){
+    var b=DB.buyers.find(function(x){return x.id===id;}); if(!b) return;
+    var M=window.slMora(b), causado=M.interes, m$=money;
+    if(b.cond && +b.cond.monto>0){
+      if(!confirm("Este comprador ya tiene una condonación de "+m$(b.cond.monto)+
+                  (b.cond.pct?" ("+b.cond.pct+"% sobre "+m$(b.cond.base||0)+")":"")+
+                  (b.cond.fecha?", otorgada el "+b.cond.fecha:"")+".\n\n"+
+                  "Aceptar para reemplazarla. Cancelar para dejarla como está.")) return;
+    }
+    if(causado<=1){ alert("Este comprador no tiene intereses de mora causados."); return; }
+    var r=prompt("Intereses de mora causados: "+m$(causado)+
+      "\n\nIndique el porcentaje a condonar (por ejemplo 75) o un valor en pesos "+
+      "(por ejemplo 15257562).\n\nEscriba 0 para eliminar una condonación existente.","");
+    if(r===null) return;
+    var n=parseFloat(String(r).replace(/[^0-9.,-]/g,"").replace(/\./g,"").replace(",","."));
+    if(isNaN(n)||n<0){ alert("Valor no válido."); return; }
+    if(n===0){ delete b.cond; save(); render(); ficha360(id);
+      alert("Condonación eliminada."); return; }
+    var pct=null, monto;
+    if(n<=100){ pct=n; monto=causado*n/100; } else { monto=Math.min(n,causado); pct=monto/causado*100; }
+    var nota=prompt("Nota u observación para el expediente (opcional):","")||"";
+    if(!confirm("Condonar "+m$(monto)+" de intereses a "+b.name+".\n\n"+
+      "Causado: "+m$(causado)+"\nCondonado: "+m$(monto)+" ("+pct.toFixed(1)+"%)\n"+
+      "A cargo del comprador: "+m$(causado-monto)+"\n\n¿Confirma?")) return;
+    b.cond={monto:monto, pct:+pct.toFixed(2), base:causado, fecha:hoyISO(),
+            por:(function(){try{return sessionStorage.getItem("sl_user")||"";}catch(_){return "";}})(), nota:nota};
+    save(); render(); ficha360(id);
+    alert("Condonación registrada: "+m$(monto)+".\nEl estado de cuenta ya la refleja.");
+  }
+  window.condonarIntereses=condonarIntereses;
 
   // triggers: código en la tabla de Compradores y filas del score
   document.addEventListener("click",function(ev){
